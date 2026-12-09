@@ -481,10 +481,12 @@ const PATCH_NOTES = [
 // go down or rate-limit independently, so we fall back through the list
 // rather than depending on one.
 const CORS_PROXIES = [
+  // Own Cloudflare Worker (host-allowlisted, edge-cached) — first choice.
+  (url) => `https://news-proxy.johnagorecki.workers.dev/?url=${encodeURIComponent(url)}`,
   (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
   (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-  (url) => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
-  (url) => `https://thingproxy.freeboard.io/fetch/${url}`,
+  // Removed Dec 2026: corsproxy.io (503s requests from github.io origins)
+  // and thingproxy.freeboard.io (domain no longer resolves).
 ];
 
 // MARKET_GROUPS and FEED_BUNDLES now live in shared-config.js (imported above).
