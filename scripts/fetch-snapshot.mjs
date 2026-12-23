@@ -77,7 +77,7 @@ function mapFeedItems(feed) {
   return sortFeedItemsByDate(items).slice(0, 25); // mirrors FEED_ITEM_FETCH_CAP in app.js
 }
 
-// Hitting the free codetabs proxy with several concurrent reddit fallback
+// Hitting a shared proxy with several concurrent reddit fallback
 // requests at once got it 503ing/timing out (observed in production).
 // Full serialization plus a retry-with-backoff (tried and reverted) made a
 // run hang well past its own timeout budgets — a hard outer withTimeout
@@ -106,7 +106,7 @@ function releaseRedditSlot() {
 async function fetchViaRedditProxy(url) {
   await acquireRedditSlot();
   try {
-    const proxyUrl = `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`;
+    const proxyUrl = `https://news-proxy.johnagorecki.workers.dev/?url=${encodeURIComponent(url)}`;
     const res = await fetch(proxyUrl, { signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`reddit proxy ${res.status}`);
     return mapFeedItems(await parser.parseString(await res.text()));
@@ -261,20 +261,27 @@ async function fetchQuotesStooq(rawSymbols) {
   return rows;
 }
 
+// /v7/finance/quote now needs a cookie + crumb (401 anonymously); the v8
+// chart endpoint still works and exposes the same fields in `meta`.
 async function fetchQuotesYahoo(rawSymbols) {
-  const yahooSymbols = rawSymbols.map(toYahooSymbol);
-  const url = `https://query1.finance.yahoo.com/v7/finance/quote?symbols=${yahooSymbols.map(encodeURIComponent).join(',')}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
-  if (!res.ok) throw new Error(`Yahoo ${res.status}`);
-  const data = await res.json();
-  const results = data.quoteResponse?.result || [];
-  const byYahooSymbol = Object.fromEntries(results.map((r) => [r.symbol, r]));
   const rows = {};
-  rawSymbols.forEach((raw, i) => {
-    const q = byYahooSymbol[yahooSymbols[i]];
-    const key = normalizeStooqSymbol(raw).toUpperCase();
-    rows[key] = { close: q ? q.regularMarketPrice : NaN, open: q ? q.regularMarketPreviousClose ?? q.regularMarketOpen : NaN };
-  });
+  let any = false;
+  await Promise.allSettled(
+    rawSymbols.map(async (raw) => {
+      const ysym = toYahooSymbol(raw);
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ysym)}?range=1d&interval=1d`;
+      const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) throw new Error(`Yahoo ${res.status}`);
+      const meta = (await res.json()).chart?.result?.[0]?.meta;
+      const close = meta?.regularMarketPrice ?? NaN;
+      if (!isNaN(close)) any = true;
+      rows[normalizeStooqSymbol(raw).toUpperCase()] = {
+        close,
+        open: meta?.chartPreviousClose ?? meta?.previousClose ?? NaN,
+      };
+    })
+  );
+  if (!any) throw new Error('Yahoo returned no usable quotes');
   return rows;
 }
 

@@ -483,10 +483,10 @@ const PATCH_NOTES = [
 const CORS_PROXIES = [
   // Own Cloudflare Worker (host-allowlisted, edge-cached) — first choice.
   (url) => `https://news-proxy.johnagorecki.workers.dev/?url=${encodeURIComponent(url)}`,
-  (url) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
   (url) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-  // Removed Dec 2026: corsproxy.io (503s requests from github.io origins)
-  // and thingproxy.freeboard.io (domain no longer resolves).
+  // Removed Dec 2026: corsproxy.io (503s requests from github.io origins),
+  // thingproxy.freeboard.io (domain no longer resolves) and
+  // api.codetabs.com (persistent 521s — origin down).
 ];
 
 // MARKET_GROUPS and FEED_BUNDLES now live in shared-config.js (imported above).
@@ -968,21 +968,31 @@ async function fetchQuotesStooq(rawSymbols) {
   return rows;
 }
 
-async function fetchQuotesYahoo(rawSymbols) {
-  const yahooSymbols = rawSymbols.map(toYahooSymbol);
-  const url = `https://query1.finance.yahoo.com/v7/finance/quote?symbols=${yahooSymbols.map(encodeURIComponent).join(',')}`;
+// Yahoo's /v7/finance/quote now requires a session cookie + crumb and
+// answers 401 to anonymous callers (through any proxy). The /v8/finance/chart
+// endpoint still works anonymously and carries the same price fields in
+// `meta`, so quote one symbol per request from that instead.
+async function fetchQuoteYahooOne(raw) {
+  const ysym = toYahooSymbol(raw);
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ysym)}?range=1d&interval=1d`;
   const res = await proxiedFetch(url, { direct: false });
-  const data = await res.json();
-  const results = data.quoteResponse?.result || [];
-  const byYahooSymbol = Object.fromEntries(results.map((r) => [r.symbol, r]));
-  return rawSymbols.map((raw, i) => {
-    const q = byYahooSymbol[yahooSymbols[i]];
-    return {
-      symbol: normalizeStooqSymbol(raw).toUpperCase(),
-      close: q ? q.regularMarketPrice : NaN,
-      open: q ? q.regularMarketPreviousClose ?? q.regularMarketOpen : NaN,
-    };
-  });
+  const meta = (await res.json()).chart?.result?.[0]?.meta;
+  return {
+    symbol: normalizeStooqSymbol(raw).toUpperCase(),
+    close: meta?.regularMarketPrice ?? NaN,
+    open: meta?.chartPreviousClose ?? meta?.previousClose ?? NaN,
+  };
+}
+
+async function fetchQuotesYahoo(rawSymbols) {
+  const settled = await Promise.allSettled(rawSymbols.map(fetchQuoteYahooOne));
+  const rows = settled.map((r, i) =>
+    r.status === 'fulfilled'
+      ? r.value
+      : { symbol: normalizeStooqSymbol(rawSymbols[i]).toUpperCase(), close: NaN, open: NaN }
+  );
+  if (!rows.some((r) => !isNaN(r.close))) throw new Error('Yahoo returned no usable quotes');
+  return rows;
 }
 
 async function fetchQuotesLive(rawSymbols) {
